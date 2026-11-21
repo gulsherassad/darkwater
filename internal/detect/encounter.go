@@ -41,14 +41,15 @@ type pairState struct {
 
 // EncounterDetector finds pairs of slow ships staying close together.
 type EncounterDetector struct {
-	MaxKm       float64                               // closer than this = "together"
-	MaxKn       float64                               // both must be slower than this
-	MaxAge      time.Duration                         // ignore ships whose last position is older
-	MinDuration time.Duration                         // together this long = encounter
-	EndAfter    time.Duration                         // apart (or unseen) this long = encounter over
-	Masked      func(lat, lon float64) bool           // optional: ports and anchorages
-	Info        func(mmsi int64) (ais.ShipInfo, bool) // optional: ship type and draught
-	OnEvent     func(EncounterEvent)
+	MaxKm         float64                               // closer than this = "together"
+	MaxKn         float64                               // both must be slower than this
+	MaxAge        time.Duration                         // ignore ships whose last position is older
+	MinDuration   time.Duration                         // together this long = encounter
+	EndAfter      time.Duration                         // apart (or unseen) this long = encounter over
+	MaxNeighbours int                                   // a ship with more close neighbours is in a crowd (harbour, fishing ground)
+	Masked        func(lat, lon float64) bool           // optional: ports and anchorages
+	Info          func(mmsi int64) (ais.ShipInfo, bool) // optional: ship type and draught
+	OnEvent       func(EncounterEvent)
 
 	mu     sync.Mutex
 	pairs  map[pairKey]*pairState
@@ -59,7 +60,8 @@ func NewEncounterDetector() *EncounterDetector {
 	return &EncounterDetector{
 		MaxKm: 0.2, MaxKn: 3,
 		MaxAge: 30 * time.Minute, MinDuration: 30 * time.Minute, EndAfter: 30 * time.Minute,
-		pairs: map[pairKey]*pairState{},
+		MaxNeighbours: 2, // allows a third vessel (bunker barge, support boat) alongside
+		pairs:         map[pairKey]*pairState{},
 	}
 }
 
@@ -122,11 +124,14 @@ func (d *EncounterDetector) scanLocked(now time.Time, ships []ais.Position) (int
 		c = append(c, p)
 	}
 
-	// 2) Sort by latitude: close ships are neighbours in this list
+	// 2) Pass one: find every close pair and count each ship's neighbours.
+	// Sorting by latitude means close ships are neighbours in this list.
 	sort.Slice(c, func(i, j int) bool { return c[i].Lat < c[j].Lat })
 	maxDLat := d.MaxKm / 111.0 // 1° latitude ≈ 111 km
 
-	var events []EncounterEvent
+	type closePair struct{ a, b ais.Position }
+	var close []closePair
+	neighbours := map[int64]int{}
 	for i := range c {
 		for j := i + 1; j < len(c); j++ {
 			if c[j].Lat-c[i].Lat > maxDLat {
@@ -139,27 +144,39 @@ func (d *EncounterDetector) scanLocked(now time.Time, ships []ais.Position) (int
 			if a.MMSI > b.MMSI {
 				a, b = b, a
 			}
-			if !d.pairAllowed(a.MMSI, b.MMSI) {
-				continue
-			}
-			k := pairKey{a.MMSI, b.MMSI}
-			s := d.pairs[k]
-			if s == nil {
-				s = &pairState{first: now}
-				d.pairs[k] = s
-			}
-			s.last = now
-			s.lat, s.lon = (a.Lat+b.Lat)/2, (a.Lon+b.Lon)/2
-			s.name1, s.name2 = a.Name, b.Name
-
-			if !s.open && now.Sub(s.first) >= d.MinDuration {
-				s.open = true
-				events = append(events, d.event(EncounterStart, now, k, s))
-			}
+			close = append(close, closePair{a, b})
+			neighbours[a.MMSI]++
+			neighbours[b.MMSI]++
 		}
 	}
 
-	// 3) Pairs not seen together for a while: close them (deleting while ranging is fine in Go)
+	// 3) Pass two: judge each pair now that crowd sizes are known
+	var events []EncounterEvent
+	for _, p := range close {
+		a, b := p.a, p.b
+		if neighbours[a.MMSI] > d.MaxNeighbours || neighbours[b.MMSI] > d.MaxNeighbours {
+			continue // part of a crowd: a harbour or fishing ground, not a transfer
+		}
+		if !d.pairAllowed(a.MMSI, b.MMSI) {
+			continue
+		}
+		k := pairKey{a.MMSI, b.MMSI}
+		s := d.pairs[k]
+		if s == nil {
+			s = &pairState{first: now}
+			d.pairs[k] = s
+		}
+		s.last = now
+		s.lat, s.lon = (a.Lat+b.Lat)/2, (a.Lon+b.Lon)/2
+		s.name1, s.name2 = a.Name, b.Name
+
+		if !s.open && now.Sub(s.first) >= d.MinDuration {
+			s.open = true
+			events = append(events, d.event(EncounterStart, now, k, s))
+		}
+	}
+
+	// 4) Pairs not seen together for a while: close them (deleting while ranging is fine in Go)
 	for k, s := range d.pairs {
 		if now.Sub(s.last) <= d.EndAfter {
 			continue
