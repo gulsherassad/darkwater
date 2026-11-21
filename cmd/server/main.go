@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/joho/godotenv"
@@ -53,6 +54,8 @@ func (l *eventLog) write(v any, t time.Time) {
 func main() {
 	watchAlpha := flag.Float64("watch", 0.01, "flag as watch below this silence chance")
 	alertAlpha := flag.Float64("alert", 0.001, "flag as alert below this silence chance")
+	addr := flag.String("addr", ":8080", "address to listen on (e.g. :80 in production)")
+	static := flag.String("static", "web/dist", "built frontend to serve at / (skipped if missing)")
 	flag.Parse()
 
 	godotenv.Load()
@@ -61,7 +64,7 @@ func main() {
 		log.Fatal("AISSTREAM_API_KEY not set")
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	store := tracker.New()
@@ -144,13 +147,23 @@ func main() {
 		log.Printf("encounters on: scanning every %s", encounterScan)
 	}
 
-	// 5) Web server runs in the foreground
+	// 5) The built map, if present (npm run build in web/)
+	staticDir := ""
+	if _, err := os.Stat(*static + "/index.html"); err == nil {
+		staticDir = *static
+		log.Printf("serving map from %s", staticDir)
+	} else {
+		log.Printf("map off: %s/index.html not found (run npm run build in web/)", *static)
+	}
+
+	// 6) Web server runs in the foreground
 	srv := &http.Server{
-		Addr: ":8080",
+		Addr: *addr,
 		Handler: api.NewRouter(api.Deps{
 			Store:        store,
 			Hub:          hub,
 			CoveragePath: coveragePath,
+			StaticDir:    staticDir,
 			Monitor:      monitor,
 			Spoof:        spoof,
 			Encounters:   enc,
@@ -158,7 +171,7 @@ func main() {
 		}),
 	}
 
-	// On Ctrl+C: stop accepting requests, give in-flight ones 5s to finish
+	// On Ctrl+C or a systemd stop: stop accepting requests, give in-flight ones 5s to finish
 	go func() {
 		<-ctx.Done()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -166,7 +179,7 @@ func main() {
 		srv.Shutdown(shutdownCtx)
 	}()
 
-	log.Println("listening on http://localhost:8080")
+	log.Printf("listening on %s", *addr)
 	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatal(err)
 	}

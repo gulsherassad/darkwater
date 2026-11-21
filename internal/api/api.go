@@ -44,11 +44,12 @@ func toShipJSON(ps []ais.Position) []shipJSON {
 	return out
 }
 
-// Deps is everything the API needs. Optional fields may be nil.
+// Deps is everything the API needs. Optional fields may be nil or empty.
 type Deps struct {
 	Store        *tracker.Store
 	Hub          *Hub
 	CoveragePath string
+	StaticDir    string                    // optional: built frontend (web/dist), served at /
 	Monitor      *detect.Monitor           // optional: dark-ship alerts
 	Spoof        *detect.SpoofDetector     // optional
 	Encounters   *detect.EncounterDetector // optional
@@ -123,6 +124,12 @@ func NewRouter(d Deps) http.Handler {
 		}
 		writeJSON(w, info)
 	})
+
+	// The map itself. "/" matches anything the /api routes above don't,
+	// because Go's router always prefers the more specific pattern.
+	if d.StaticDir != "" {
+		mux.Handle("GET /", http.FileServer(http.Dir(d.StaticDir)))
+	}
 
 	return mux
 }

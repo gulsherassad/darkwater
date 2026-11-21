@@ -37,3 +37,4 @@ data/
 ml/.venv/
 __pycache__/
 *.txt
+/server
