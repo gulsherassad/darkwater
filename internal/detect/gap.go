@@ -17,6 +17,15 @@ const (
 	MaxSilence     = 6 * time.Hour // beyond this the projection is meaningless
 	MinCellData    = 30            // ship-minutes needed before we trust a cell's reception
 	MaxFeedDownMin = 5             // longer feed outages during a silence: don't judge
+
+	// Fallback timer, for silences the reception model can't see (unknown
+	// cells): flag a moving ship after this many live minutes of silence...
+	DefaultFallbackMinutes = 90
+	// ...if the model judged less than this share of those minutes. When the
+	// model judged most of the silence and didn't flag it, reception there is
+	// poor enough to explain it: overriding that would bring back the naive
+	// timer's false alarms exactly where the model is meant to prevent them.
+	FallbackMaxJudgedShare = 0.5
 )
 
 // FeedAlive reports whether our feed was receiving anything in a given
@@ -74,6 +83,41 @@ func ScoreGap(m *reception.Model, last ais.Position, now time.Time, alive FeedAl
 	res.JudgedMinutes = len(cells)
 	res.LogP = m.SilenceLogProb(cells)
 	return res
+}
+
+// LiveMinutes counts the minutes of a silence (capped at MaxSilence, as in
+// ScoreGap) in which the feed could have heard the ship: our feed was alive
+// and the ship's projected position was inside the study area (the feed's
+// bounding box). Ships that sail out of the box don't accumulate silence.
+func LiveMinutes(last ais.Position, now time.Time, alive FeedAlive) int {
+	minutes := int(min(now.Sub(last.Time), MaxSilence) / time.Minute)
+	n := 0
+	for i := 1; i <= minutes; i++ {
+		if alive != nil && !alive(last.Time.Add(time.Duration(i)*time.Minute).Unix()/60) {
+			continue
+		}
+		lat, lon := Project(last, float64(i))
+		if grid.InDenmark(ais.Position{Lat: lat, Lon: lon}) {
+			n++
+		}
+	}
+	return n
+}
+
+// Timeout is the fallback timer. r is ScoreGap's result for the same ship and
+// time. It fires when the ship was moving at its last fix, the feed-outage rule
+// allows a judgement (as for the model), it has been silent for at least
+// fallbackMin live minutes (LiveMinutes), and the model judged less than
+// FallbackMaxJudgedShare of them. fallbackMin <= 0 disables it.
+func Timeout(r GapResult, last ais.Position, now time.Time, alive FeedAlive, fallbackMin int) bool {
+	if fallbackMin <= 0 || last.SpeedKn < MinSpeedKn || r.FeedDownMinutes > MaxFeedDownMin {
+		return false
+	}
+	if r.SilentMinutes-r.FeedDownMinutes < fallbackMin {
+		return false // can't reach the threshold: skip the projection
+	}
+	live := LiveMinutes(last, now, alive)
+	return live >= fallbackMin && float64(r.JudgedMinutes) < FallbackMaxJudgedShare*float64(live)
 }
 
 // Project: where the ship probably is after `minutes`, by dead reckoning.

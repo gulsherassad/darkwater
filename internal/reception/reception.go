@@ -42,6 +42,16 @@ func (m *Model) Data(c h3.Cell) Counts {
 	return m.cells[c]
 }
 
+// Cells lists every cell with data, sorted.
+func (m *Model) Cells() []h3.Cell {
+	cells := make([]h3.Cell, 0, len(m.cells))
+	for c := range m.cells {
+		cells = append(cells, c)
+	}
+	sort.Slice(cells, func(i, j int) bool { return cells[i] < cells[j] })
+	return cells
+}
+
 // Prob is the chance the feed hears a ship in cell c during one minute.
 // Cells with little data are pulled toward the global rate.
 func (m *Model) Prob(c h3.Cell) float64 {
@@ -70,11 +80,7 @@ func (m *Model) Save(path string) error {
 	}
 	defer f.Close()
 
-	cells := make([]h3.Cell, 0, len(m.cells))
-	for c := range m.cells {
-		cells = append(cells, c)
-	}
-	sort.Slice(cells, func(i, j int) bool { return cells[i] < cells[j] })
+	cells := m.Cells()
 
 	w := csv.NewWriter(f)
 	w.Write([]string{"cell", "present", "heard", "prob"})

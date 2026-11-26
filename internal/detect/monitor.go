@@ -18,6 +18,12 @@ const (
 	LevelAlert = "alert" // genuinely unlikely to be bad reception
 )
 
+// Why a ship was flagged
+const (
+	ReasonModel   = "model"   // the reception model finds the silence unlikely
+	ReasonTimeout = "timeout" // fallback timer: long silence the model couldn't judge
+)
+
 // Event kinds, logged whenever a ship's alert status changes
 const (
 	EventOpen       = "open"       // newly flagged
@@ -32,6 +38,7 @@ type Alert struct {
 	MMSI          int64     `json:"mmsi"`
 	Name          string    `json:"name"`
 	Level         string    `json:"level"`
+	Reason        string    `json:"reason"` // ReasonModel or ReasonTimeout
 	SilentMinutes int       `json:"silentMinutes"`
 	JudgedMinutes int       `json:"judgedMinutes"`
 	Chance        float64   `json:"chance"` // chance bad reception explains the silence
@@ -62,7 +69,10 @@ type Monitor struct {
 	alive      FeedAlive
 	WatchAlpha float64
 	AlertAlpha float64
-	OnEvent    func(Event) // optional: called for every status change
+	// FallbackMinutes: live minutes of silence before the fallback timer flags
+	// a moving ship the model couldn't judge (watch level). 0 disables it.
+	FallbackMinutes int
+	OnEvent         func(Event) // optional: called for every status change
 
 	mu     sync.RWMutex
 	alerts []Alert
@@ -73,7 +83,8 @@ func NewMonitor(m *reception.Model, store *tracker.Store, alive FeedAlive) *Moni
 	return &Monitor{
 		model: m, store: store, alive: alive,
 		WatchAlpha: 0.01, AlertAlpha: 0.001,
-		prev: map[int64]Alert{},
+		FallbackMinutes: DefaultFallbackMinutes,
+		prev:            map[int64]Alert{},
 	}
 }
 
@@ -87,18 +98,20 @@ func (mo *Monitor) Scan(now time.Time) ([]Alert, int) {
 		if r.JudgedMinutes > 0 {
 			judged++
 		}
-		level := ""
+		level, reason := "", ReasonModel
 		switch {
 		case r.Suspicious(mo.AlertAlpha):
 			level = LevelAlert
 		case r.Suspicious(mo.WatchAlpha):
 			level = LevelWatch
+		case Timeout(r, p, now, mo.alive, mo.FallbackMinutes):
+			level, reason = LevelWatch, ReasonTimeout
 		default:
 			continue
 		}
 		projLat, projLon := Project(p, float64(r.SilentMinutes))
 		out = append(out, Alert{
-			MMSI: p.MMSI, Name: p.Name, Level: level,
+			MMSI: p.MMSI, Name: p.Name, Level: level, Reason: reason,
 			SilentMinutes: r.SilentMinutes, JudgedMinutes: r.JudgedMinutes, Chance: r.Prob(),
 			LastSeen: p.Time, LastLat: p.Lat, LastLon: p.Lon,
 			SpeedKn: p.SpeedKn, CourseDeg: p.CourseDeg,

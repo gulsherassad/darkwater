@@ -32,11 +32,10 @@ import (
 const priorStrength = 20.0 // same as the live server
 
 var (
-	alphas      = []float64{0.05, 0.01, 0.001, 0.0001}
-	naive       = []int{15, 30, 60, 90, 120}
-	withinMin   = []int{30, 60, 120}
-	stratAlpha  = 2 // index of α = 0.001
-	stratWithin = 60
+	alphas     = []float64{0.05, 0.01, 0.001, 0.0001}
+	naive      = []int{15, 30, 60, 90, 120}
+	withinMin  = []int{30, 60, 120}
+	stratAlpha = 2 // index of α = 0.001
 )
 
 // One synthetic switch-off and what the detector did about it.
@@ -51,9 +50,11 @@ type injection struct {
 func main() {
 	seeds := flag.Int("seeds", 5, "switch-off times per ship (seeds 1..N)")
 	outPath := flag.String("out", "data/ml/injection.csv", "per-injection results")
+	fallbackMin := flag.Int("fallback", detect.DefaultFallbackMinutes, "fallback timer threshold, live silent minutes (0 = off), as the server's -fallback")
+	modelPath := flag.String("model", "", "score with this saved reception model instead of refitting on this day's fit-set ships")
 	flag.Parse()
 	if flag.NArg() < 2 {
-		fmt.Fprintln(os.Stderr, "usage: go run ./cmd/inject [-seeds 5] [-out path] <dma.csv> <recording.jsonl>...")
+		fmt.Fprintln(os.Stderr, "usage: go run ./cmd/inject [-seeds 5] [-out path] [-fallback 90] [-model saved.csv] <dma.csv> <recording.jsonl>...")
 		os.Exit(2)
 	}
 
@@ -122,6 +123,13 @@ func main() {
 		counts[grid.CellOf(ais.Position{Lat: f.Lat, Lon: f.Lon})] = c
 	})
 	model := reception.Fit(counts, priorStrength)
+	modelDesc := "fit-set ships only"
+	if *modelPath != "" {
+		if model, err = reception.Load(*modelPath, priorStrength); err != nil {
+			log.Fatal(err)
+		}
+		modelDesc = "loaded from " + *modelPath
+	}
 
 	ships := make([]int64, 0, len(truth))
 	for mmsi := range truth {
@@ -147,7 +155,7 @@ func main() {
 			injs = append(injs, injection{
 				mmsi: mmsi, seed: seed, t: t,
 				prob: model.Prob(cell), known: model.Data(cell).Present >= detect.MinCellData,
-				out: Watch(model, last, t, watchSteps, alive, endMinute, alphas, naive),
+				out: Watch(model, last, t, watchSteps, alive, endMinute, alphas, naive, *fallbackMin),
 			})
 		}
 	}
@@ -155,6 +163,8 @@ func main() {
 	// 5) Controls: real gaps of the same held-out ships, DMA confirms present and moving
 	ctlAlpha := make([]int, len(alphas))
 	ctlNaive := make([]int, len(naive))
+	ctlCombined := make([]int, len(alphas))
+	ctlFallback := 0
 	ctlGaps, ctlShips, ctlMinutes := 0, 0, 0
 	for _, mmsi := range ships {
 		fs := feed[mmsi]
@@ -164,7 +174,7 @@ func main() {
 			if !controlGap(truth[mmsi], a, b) {
 				continue
 			}
-			o := Watch(model, a, a.Time.Add(time.Minute), controlSteps(a, b), alive, endMinute, alphas, naive)
+			o := Watch(model, a, a.Time.Add(time.Minute), controlSteps(a, b), alive, endMinute, alphas, naive, *fallbackMin)
 			ctlGaps++
 			ctlMinutes += o.Watched
 			used = true
@@ -172,6 +182,12 @@ func main() {
 				if d != notDetected {
 					ctlAlpha[k]++
 				}
+				if firstOf(d, o.Fallback) != notDetected {
+					ctlCombined[k]++
+				}
+			}
+			if o.Fallback != notDetected {
+				ctlFallback++
 			}
 			for k, d := range o.Naive {
 				if d != notDetected {
@@ -198,9 +214,13 @@ func main() {
 			full++
 		}
 	}
+	run, window, windowStart := feedStretches(alive, firstMin, endMinute, detect.MaxFeedDownMin)
 	fmt.Printf("feed: %s → %s UTC, %d alive minutes\n",
 		time.Unix(firstMin*60, 0).UTC().Format("2006-01-02 15:04"), time.Unix(endMinute*60, 0).UTC().Format("15:04"), aliveMinutes)
-	fmt.Printf("reception model: fit-set ships only, prior strength %.0f, overall hearing %.1f%%/min\n", priorStrength, 100*model.Global)
+	fmt.Printf("longest feed stretch: %d min unbroken; %d min with ≤ %d down minutes (from %s UTC) = the longest watch possible\n",
+		run, window, detect.MaxFeedDownMin, time.Unix(windowStart*60, 0).UTC().Format("15:04"))
+	fmt.Printf("reception model: %s, prior strength %.0f, overall hearing %.1f%%/min\n", modelDesc, priorStrength, 100*model.Global)
+	fmt.Printf("fallback timer: %d live minutes (0 = off), fires if the model judged < %.0f%% of them\n", *fallbackMin, 100*detect.FallbackMaxJudgedShare)
 	fmt.Printf("held-out ships with DMA truth: %d, with a usable switch-off time: %d\n", len(ships), eligible)
 	fmt.Printf("injections: %d (%d ships × %d seeds); watch ended at end of feed data: %d, at a feed outage: %d, watched full 6 h: %d\n",
 		len(injs), eligible, *seeds, censored, outage, full)
@@ -223,6 +243,7 @@ func main() {
 		}
 		rows = append(rows, r)
 	}
+	naiveFrom := len(rows)
 	for k, n := range naive {
 		r := row{label: fmt.Sprintf("naive ≥ %d min", n), alarms: ctlNaive[k]}
 		for _, in := range injs {
@@ -233,49 +254,77 @@ func main() {
 		}
 		rows = append(rows, r)
 	}
+	naiveTo := len(rows)
+	var matchFrom []int // rows to match against naive: model, then combined
+	for k := range alphas {
+		matchFrom = append(matchFrom, k)
+	}
+	if *fallbackMin > 0 {
+		r := row{label: fmt.Sprintf("fallback %d", *fallbackMin), alarms: ctlFallback}
+		for _, in := range injs {
+			r.surv.add(in.out.Fallback, in.out.Watched)
+			if in.out.Fallback == 0 {
+				r.atT++
+			}
+		}
+		rows = append(rows, r)
+		for k, a := range alphas {
+			r := row{label: fmt.Sprintf("α=%g+fb%d", a, *fallbackMin), alarms: ctlCombined[k]}
+			for _, in := range injs {
+				d := firstOf(in.out.Alpha[k], in.out.Fallback)
+				r.surv.add(d, in.out.Watched)
+				if d == 0 {
+					r.atT++
+				}
+			}
+			matchFrom = append(matchFrom, len(rows))
+			rows = append(rows, r)
+		}
+	}
 
 	rate := func(s *survival, x int) string {
 		r, n, ok := s.within(x)
 		if !ok {
-			return fmt.Sprintf("%13s", fmt.Sprintf("n/a (n=%d)", n))
+			return fmt.Sprintf("%17s", fmt.Sprintf("n/a (n=%d)", n))
 		}
-		return fmt.Sprintf("%13s", fmt.Sprintf("%.1f%% (%d)", 100*r, n))
+		return fmt.Sprintf("%17s", fmt.Sprintf("%.1f%% (%d|%d)", 100*r, n, s.atRisk(x)))
 	}
 	median := func(s *survival) string {
 		if m, ok := s.median(); ok {
-			return fmt.Sprintf("%d min", m)
+			return fmt.Sprintf("%d min (%d)", m, s.atRisk(m))
 		}
 		return "not reached"
 	}
 
-	fmt.Println("DETECTION (Kaplan–Meier, censored at end of feed data; (n) = injections that inform the rate:")
-	fmt.Println("detected by then, or watched that long undetected) and FALSE ALARMS on controls")
-	fmt.Printf("%-16s %8s %9s %13s %13s %13s %12s %10s\n", "rule", "alarms", "per 100h", "≤ 30 min", "≤ 1 h", "≤ 2 h", "median", "at T")
+	fmt.Println("DETECTION (Kaplan–Meier, censored at end of feed data / feed outage) and FALSE ALARMS on controls")
+	fmt.Println("(n|r): n = injections that inform the rate (detected by then, or watched that long undetected);")
+	fmt.Println("r = still under watch and undetected at that minute. Median (r) = at risk at the median.")
+	fmt.Printf("%-16s %8s %9s %17s %17s %17s %14s %6s\n", "rule", "alarms", "per 100h", "≤ 30 min", "≤ 1 h", "≤ 2 h", "median", "at T")
 	for i := range rows {
 		r := &rows[i]
 		fmt.Printf("%-16s %8d %9.2f", r.label, r.alarms, perHundred(r.alarms))
 		for _, x := range withinMin {
 			fmt.Printf(" %s", rate(&r.surv, x))
 		}
-		fmt.Printf(" %12s %10d\n", median(&r.surv), r.atT)
+		fmt.Printf(" %14s %6d\n", median(&r.surv), r.atT)
 	}
 	fmt.Println(`"at T" = already flagged at the switch-off moment, from feed silence before it`)
 	fmt.Printf("0 alarms in %.1f ship-hours ⇒ true rate < %.2f per 100 h (95%%, rule of three)\n", ctlHours, perHundred(3))
 
 	// 7) Matched false alarms: for each α, the naive N with the closest alarm rate
 	fmt.Printf("\nMATCHED FALSE ALARMS (naive N with the closest rate to each α; ties → shortest N)\n")
-	fmt.Printf("%-14s %9s %13s %12s   %-14s %9s %13s %12s\n", "model", "per 100h", "≤ 1 h", "median", "naive", "per 100h", "≤ 1 h", "median")
-	for k := range alphas {
-		best := len(alphas)
-		for j := len(alphas); j < len(rows); j++ {
+	fmt.Printf("%-16s %9s %17s %17s %14s   %-14s %9s %17s %17s %14s\n", "model", "per 100h", "≤ 1 h", "≤ 2 h", "median", "naive", "per 100h", "≤ 1 h", "≤ 2 h", "median")
+	for _, k := range matchFrom {
+		best := naiveFrom
+		for j := naiveFrom; j < naiveTo; j++ {
 			if math.Abs(float64(rows[j].alarms-rows[k].alarms)) < math.Abs(float64(rows[best].alarms-rows[k].alarms)) {
 				best = j
 			}
 		}
 		m, n := &rows[k], &rows[best]
-		fmt.Printf("%-14s %9.2f %s %12s   %-14s %9.2f %s %12s\n",
-			m.label, perHundred(m.alarms), rate(&m.surv, 60), median(&m.surv),
-			n.label, perHundred(n.alarms), rate(&n.surv, 60), median(&n.surv))
+		fmt.Printf("%-16s %9.2f %s %s %14s   %-14s %9.2f %s %s %14s\n",
+			m.label, perHundred(m.alarms), rate(&m.surv, 60), rate(&m.surv, 120), median(&m.surv),
+			n.label, perHundred(n.alarms), rate(&n.surv, 60), rate(&n.surv, 120), median(&n.surv))
 	}
 
 	// 8) By reception quality of the cell at T (terciles of hearing chance among judgeable cells)
@@ -297,18 +346,35 @@ func main() {
 			{fmt.Sprintf("good (≥ %.1f%%)", 100*hi), func(in injection) bool { return in.known && in.prob >= hi }},
 			{fmt.Sprintf("cell < %d min data", detect.MinCellData), func(in injection) bool { return !in.known }},
 		}
-		fmt.Printf("\nBY RECEPTION AT T (model α=%g, detected ≤ %d min; bands = terciles of cell hearing chance/min)\n", alphas[stratAlpha], stratWithin)
-		fmt.Printf("%-24s %6s %13s %12s\n", "cell reception", "inj.", "≤ 1 h", "median")
+		type detector struct {
+			label string
+			at    func(injection) int
+		}
+		dets := []detector{
+			{fmt.Sprintf("model α=%g", alphas[1]), func(in injection) int { return in.out.Alpha[1] }},
+			{fmt.Sprintf("model α=%g", alphas[stratAlpha]), func(in injection) int { return in.out.Alpha[stratAlpha] }},
+			{"naive ≥ 30 min", func(in injection) int { return in.out.Naive[1] }},
+			{"naive ≥ 90 min", func(in injection) int { return in.out.Naive[3] }},
+		}
+		if *fallbackMin > 0 {
+			dets = append(dets,
+				detector{fmt.Sprintf("fallback %d", *fallbackMin), func(in injection) int { return in.out.Fallback }},
+				detector{fmt.Sprintf("α=%g+fb%d", alphas[1], *fallbackMin), func(in injection) int { return firstOf(in.out.Alpha[1], in.out.Fallback) }})
+		}
+		fmt.Printf("\nBY RECEPTION AT T (bands = terciles of cell hearing chance/min among judgeable cells)\n")
+		fmt.Printf("%-24s %-16s %6s %17s %17s %17s %14s\n", "cell reception", "detector", "inj.", "≤ 30 min", "≤ 1 h", "≤ 2 h", "median")
 		for _, g := range groups {
-			var s survival
-			n := 0
-			for _, in := range injs {
-				if g.keep(in) {
-					s.add(in.out.Alpha[stratAlpha], in.out.Watched)
-					n++
+			for _, d := range dets {
+				var s survival
+				n := 0
+				for _, in := range injs {
+					if g.keep(in) {
+						s.add(d.at(in), in.out.Watched)
+						n++
+					}
 				}
+				fmt.Printf("%-24s %-16s %6d %s %s %s %14s\n", g.label, d.label, n, rate(&s, 30), rate(&s, 60), rate(&s, 120), median(&s))
 			}
-			fmt.Printf("%-24s %6d %s %12s\n", g.label, n, rate(&s, stratWithin), median(&s))
 		}
 	}
 
@@ -336,6 +402,7 @@ func writeCSV(path string, injs []injection) error {
 	for _, n := range naive {
 		head = append(head, fmt.Sprintf("detect_min_naive_%d", n))
 	}
+	head = append(head, "detect_min_fallback")
 	fmt.Fprintln(w, strings.Join(head, ","))
 	cell := func(d int) string {
 		if d == notDetected {
@@ -352,6 +419,7 @@ func writeCSV(path string, injs []injection) error {
 		for _, d := range in.out.Naive {
 			row = append(row, cell(d))
 		}
+		row = append(row, cell(in.out.Fallback))
 		fmt.Fprintln(w, strings.Join(row, ","))
 	}
 	return w.Flush()

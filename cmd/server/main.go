@@ -54,6 +54,7 @@ func (l *eventLog) write(v any, t time.Time) {
 func main() {
 	watchAlpha := flag.Float64("watch", 0.01, "flag as watch below this silence chance")
 	alertAlpha := flag.Float64("alert", 0.001, "flag as alert below this silence chance")
+	fallback := flag.Int("fallback", detect.DefaultFallbackMinutes, "flag moving ships the model can't judge after this many live silent minutes (0 = off)")
 	addr := flag.String("addr", ":8080", "address to listen on (e.g. :80 in production)")
 	static := flag.String("static", "web/dist", "built frontend to serve at / (skipped if missing)")
 	flag.Parse()
@@ -111,12 +112,13 @@ func main() {
 	} else {
 		monitor = detect.NewMonitor(model, store, live.Alive)
 		monitor.WatchAlpha, monitor.AlertAlpha = *watchAlpha, *alertAlpha
+		monitor.FallbackMinutes = *fallback
 		monitor.OnEvent = func(e detect.Event) {
 			events.write(e, e.Time)
-			log.Printf("event: %-10s %-20s %9d  %s  silent %d min", e.Kind, e.Name, e.MMSI, e.Level, e.SilentMinutes)
+			log.Printf("event: %-10s %-20s %9d  %s (%s)  silent %d min", e.Kind, e.Name, e.MMSI, e.Level, e.Reason, e.SilentMinutes)
 		}
 		go monitor.Run(ctx, scanEvery, hub.BroadcastAlerts)
-		log.Printf("detector on: scanning every %s (watch < %g, alert < %g)", scanEvery, *watchAlpha, *alertAlpha)
+		log.Printf("detector on: scanning every %s (watch < %g, alert < %g, fallback %d min)", scanEvery, *watchAlpha, *alertAlpha, *fallback)
 	}
 
 	// 4) Encounter detector: scans once a minute (needs the port mask, or ports flood it)

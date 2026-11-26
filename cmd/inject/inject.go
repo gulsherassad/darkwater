@@ -25,17 +25,19 @@ type Outcome struct {
 	Outage   bool  // ...and it was a feed outage (detector stops judging by design)
 	Alpha    []int // per alpha: first minute flagged, or notDetected
 	Naive    []int // per naive threshold: first minute flagged, or notDetected
+	Fallback int   // first minute the fallback timer (detect.Timeout) fired, or notDetected
 }
 
 // Watch scores a ship whose last feed fix is `last`, at start, start+1 min, ...
 // for up to `steps` minutes, exactly as the live monitor would (detect.ScoreGap).
 // It stops early at the end of the feed data (endMinute, Unix minutes), when a
 // feed outage makes the silence unjudgeable (detect.MaxFeedDownMin), or once
-// every rule has fired.
+// every rule has fired. fallbackMin is the fallback timer's threshold, exactly
+// as the live monitor uses it (0 = off).
 func Watch(m *reception.Model, last ais.Position, start time.Time, steps int,
-	alive detect.FeedAlive, endMinute int64, alphas []float64, naive []int) Outcome {
+	alive detect.FeedAlive, endMinute int64, alphas []float64, naive []int, fallbackMin int) Outcome {
 
-	o := Outcome{Alpha: fill(len(alphas)), Naive: fill(len(naive))}
+	o := Outcome{Alpha: fill(len(alphas)), Naive: fill(len(naive)), Fallback: notDetected}
 	for k := 0; k < steps; k++ {
 		now := start.Add(time.Duration(k) * time.Minute)
 		if now.Unix()/60 > endMinute {
@@ -63,6 +65,13 @@ func Watch(m *reception.Model, last ais.Position, start time.Time, steps int,
 			}
 			pending = pending || o.Naive[i] == notDetected
 		}
+		if fallbackMin > 0 && o.Fallback == notDetected {
+			if detect.Timeout(r, last, now, alive, fallbackMin) {
+				o.Fallback = k
+			} else {
+				pending = true
+			}
+		}
 		if !pending {
 			return o // every rule has fired: nothing left to learn
 		}
@@ -81,6 +90,45 @@ func feedDown(last ais.Position, now time.Time, alive detect.FeedAlive) int {
 		}
 	}
 	return down
+}
+
+// firstOf: the earlier of two detection minutes (either may be notDetected).
+// "Model OR fallback" fires at the first minute either does.
+func firstOf(a, b int) int {
+	switch {
+	case a == notDetected:
+		return b
+	case b == notDetected:
+		return a
+	}
+	return min(a, b)
+}
+
+// feedStretches: over minutes [from, to], the longest run of consecutive alive
+// minutes, and the longest window containing at most maxDown down minutes
+// (what caps a watch: the outage rule ends it after more than maxDown).
+func feedStretches(alive detect.FeedAlive, from, to int64, maxDown int) (run, window int, windowStart int64) {
+	cur, down := 0, 0
+	lo := from
+	for m := from; m <= to; m++ {
+		if alive(m) {
+			cur++
+			run = max(run, cur)
+		} else {
+			cur = 0
+			down++
+		}
+		for down > maxDown {
+			if !alive(lo) {
+				down--
+			}
+			lo++
+		}
+		if w := int(m - lo + 1); w > window {
+			window, windowStart = w, lo
+		}
+	}
+	return run, window, windowStart
 }
 
 func fill(n int) []int {
@@ -223,6 +271,18 @@ func (s *survival) within(x int) (rate float64, n int, ok bool) {
 		return 0, n, false
 	}
 	return 1 - surv, n, true
+}
+
+// atRisk: injections still under watch, undetected, at minute x. The
+// Kaplan–Meier estimate at x rests on these; when few, it is fragile.
+func (s *survival) atRisk(x int) int {
+	n := 0
+	for _, ti := range s.times {
+		if ti >= x {
+			n++
+		}
+	}
+	return n
 }
 
 // median: first minute by which half the injections are detected (ok = false if never reached).

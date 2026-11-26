@@ -195,3 +195,79 @@
   −74…−89% at matched sensitivity) can't show here because 120 control ship-hours can't measure rates < 2.5/100 h
 - Next: rerun with aisdk-2026-11-18 + Nov 18 data/raw-server recordings (longer overlap); refit reception on more feed hours
   before trusting α-based detection rates
+
+## Fallback timer (internal/detect, server -fallback, default 90)
+- Model can't judge unknown cells (60% of Nov 12 injections, 31% of Nov 20 ones started in cells < 30 ship-min) → those silences were never flagged
+- Rule (detect.Timeout): last fix ≥ MinSpeedKn, feed-outage rule as for the model (> MaxFeedDownMin down → no judgement),
+  ≥ 90 **live** minutes of silence (feed alive AND projected position inside the study area = feed bbox, capped at MaxSilence),
+  and the model judged < 50% of those live minutes → watch, reason "timeout"
+- Why "< 50% judged" and not "JudgedMinutes == 0": if the model scored most of the silence and still didn't flag it, reception there
+  is poor enough to explain it; overriding would reintroduce naive-timer false alarms exactly where the model is meant to stop them
+- Why only in-area minutes: ships sailing out of the bbox go silent for good; without this every ship leaving the box would fire
+- Alert/Event JSON now carry `reason` ("model" | "timeout"); ScoreGap unchanged
+
+## Nov 20 DMA/feed overlap (data/raw-server/2026-11-20T*.jsonl)
+- Feed actually alive 314 min (3.2× Nov 12's 99), in pieces: 23:59–00:37, 04:47–06:34, 18:42–20:01, 21:03–23:28 (T22 with reconnects)
+- Longest unbroken stretch 108 min (04:47–06:34); longest window with ≤ 5 down minutes 113 min → caps every watch; ≤ 2 h rates unmeasurable
+
+## Reception model, Nov 20 (cmd/reception -out data/grid/reception-res6-2026-11-20.csv; live model NOT replaced)
+- 603,723 present ship-minutes (419,752 DMA fixes, 183,971 = 30.5% interpolated across DMA gaps ≤ 15 min); fit 297,325 / eval 306,398
+- Overall hearing 5.8%/min (Nov 12: 6.1%); 925 cells ≥ 30 ship-min: 0.4% (10th) / 2.9% (median) / 19.7% (90th) — Nov 12: 0.7 / 3.0 / 18.9
+- Silence to flag (good / typical / poor): α=0.05 → 14 / 101 / 798 min; α=0.01 → 22 / 155 / 1227; α=0.001 → 32 / 232 / 1841
+- False alarms on eval ships, 12,239 feed gaps over 5,107 ship-hours (4.4× Nov 12's 1,145):
+  - naive ≥ 15: 681 (13.3/100 h) vs α=0.05 (14 min in good cells): 241 (4.7) → 65% fewer
+  - naive ≥ 20: 391 (7.7) vs α=0.01 (22 min): 79 (1.5) → 80% fewer
+  - naive ≥ 30: 125 (2.4) vs α=0.001 (32 min): 24 (0.5) → 81% fewer
+  - naive ≥ 60: 7 (0.1); ≥ 90: 0
+- 81.5% of eval ship-minutes are in judgeable cells (fit-set model)
+
+## Stability: Nov 12 model (data/grid/reception-res6.csv, all ships) vs Nov 20
+- Cells ≥ 30 ship-min on both days (623): Pearson 0.80, Spearman 0.86; |diff| median 1.4 pp, p90 10.9 pp;
+  Nov 20 / Nov 12 median ×0.79 (p10–p90 ×0.28–×1.68); 60% within a factor of 2; 8% |z| > 3 (binomial, overstated: minutes within a ship correlate)
+- Cells ≥ 300 ship-min on both (113): Pearson 0.93, Spearman 0.94; |diff| median 0.7 pp, p90 3.4 pp; median ×0.75; 57% within ×2; 16% |z| > 3
+  → ranking of cells is stable; levels are ~20–25% lower on Nov 20 (feed throttling varies by day?) and individual cells can move ×2–3
+- Same Nov 20 eval gaps scored with the Nov 12 model: α=0.05 279 (5.5/100 h), α=0.01 65 (1.3), α=0.001 8 (0.2)
+  vs Nov 20 fit-set 241 / 79 / 24 → mixed: more at α=0.05, fewer at α ≤ 0.01; out-of-day use doesn't inflate false alarms
+- Nov 12 model judges 85.7% of Nov 20 eval ship-minutes (fit-set: 81.5%)
+- Injection with the Nov 12 model (cmd/inject -model): fewer alarms (α=0.01: 16 vs 22) and lower detection (≤ 1 h 34.2% vs 41.1%)
+  → no case for replacing the live model on false-alarm grounds; a model fitted on Nov 12 + Nov 20 counts would have the most data
+
+## Injection eval, Nov 20 (cmd/inject, fit-set model, fallback 90; data/ml/injection-2026-11-20.csv)
+- 1,340 held-out ships, 322 with a usable switch-off time → 1,610 injections; every watch censored by a feed outage (0 full 6 h)
+- Controls: 6,410 real gaps on 327 held-out ships, 436.6 ship-hours (3.6× Nov 12) → "0 alarms" bounds < 0.69/100 h
+- (n|r) = informing injections | still at risk at that minute
+
+| rule | alarms | per 100 h | ≤ 30 min | ≤ 1 h | median |
+|---|---|---|---|---|---|
+| model α=0.05  | 87 | 19.93 | 40.3% (822\|424) | 51.4% (645\|179) | 51 min |
+| model α=0.01  | 22 | 5.04  | 28.4% (761\|511) | 41.1% (536\|212) | not reached |
+| model α=0.001 | 6  | 1.37  | 11.1% (736\|661) | 30.7% (452\|253) | not reached |
+| naive ≥ 15    | 210 | 48.10 | 100% (1091) | 100% | 12 min |
+| naive ≥ 30    | 28 | 6.41  | 100% (830) | 100% | 27 min |
+| naive ≥ 60    | 3  | 0.69  | 2.4% (749) | 100% (439\|79) | 58 min |
+| naive ≥ 90    | 0  | 0     | 0.6% (741) | 1.1% (378\|369) | 87 min (58 at risk) |
+| naive ≥ 120   | 0  | 0     | 0% | 0% | not reached |
+| fallback 90 alone | 0 | 0 | 0.3% (738) | 0.3% (373\|370) | not reached |
+| α=0.01 + fallback 90 | 22 | 5.04 | 28.6% (764) | 41.3% (539\|212) | 84 min (51 at risk) |
+| α=0.001 + fallback 90 | 6 | 1.37 | 11.4% (739) | 30.9% (455\|253) | 87 min (47 at risk) |
+- ≤ 2 h: n/a for every model/combined rule (longest watch 113 min)
+- Matched false alarms: α=0.01 (5.0/100 h) vs naive ≥ 30 (6.4): 41% vs 100% within 1 h; α=0.001 (1.4) vs naive ≥ 60 (0.7): 31% vs 100%
+  → as on Nov 12, at equal measured false alarms the naive timer detects more on this data
+- Fallback adds no control alarms (no control gap reached 90 live min: the cost of any ≥ 90-min rule is unmeasured here, only < 0.69/100 h)
+- Injections watched past 90 min (n=71, 53 ships, all in the 04:42–06:34 stretch), detected by 90 min:
+  model α=0.01 31 (44%) → + fallback 59 (83%); α=0.001 24 → 54; naive ≥ 90 71 (100%)
+- By reception at T (≤ 1 h, model α=0.01 → α=0.01 + fallback): poor < 8.2% 16.8% (n=81) → 16.8%; median 51.0% (143) → 51.0%;
+  good ≥ 16.2% 74.7% (191) → 74.7%; cell < 30 min data 19.5% (121) → 20.2% (124). Fallback only shows after 90 min, past most watches
+- Stratified α=0.001 ≤ 1 h: poor 9.6% (77), median 41.7% (123), good 58.3% (138), unknown 11.1% (114)
+
+## Live alerts vs DMA, Nov 20 (cmd/alertcheck, data/alerts/2026-11-20T*.jsonl, -feed restricts to feed-alive minutes)
+- 80 silence events → 35 episodes (ship + last-heard fix) on 32 ships; all from the model (logs predate the fallback)
+- feed miss (DMA heard the ship while our feed was alive and silent): 32 episodes / 29 ships, 7 reached alert
+- silent to both: 0; DMA one-sided: 0
+- no DMA: 3 episodes / 3 ships, all reached alert, all unnamed: 234851788 (54.45 N 12.00 E, Fehmarn Belt),
+  214487344 (57.71 N 11.10 E) and 217808350 (57.66 N 11.83 E) — Swedish west coast, outside DMA's view
+- Every judgeable live alert on Nov 20 was a false alarm. Most windows 15–40 min, ships at 6–13 kn in mid-strait; typical DMA fixes in nearly every gap minute
+- Weakest "miss": ELISE (Kiel Fjord) — DMA fixes in 1 minute of 42; DMA's own reception there is sparse
+- Several windows end at a "cleared" after the laptop slept (06:54, 20:53): DMA fixes during our outage are excluded but listed
+- Implication: these were feed throttling, not dark ships. Possible causes (untested): the live model's per-cell hearing is
+  ~25% above Nov 20 levels (stability check), and feed silences are correlated across ships (several open within minutes, e.g. 05:07–05:12)
