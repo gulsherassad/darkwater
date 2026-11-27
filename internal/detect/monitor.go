@@ -20,8 +20,24 @@ const (
 
 // Why a ship was flagged
 const (
+	ReasonTimer   = "timer"   // timer mode: silent for -watch-min / -alert-min live minutes
 	ReasonModel   = "model"   // the reception model finds the silence unlikely
 	ReasonTimeout = "timeout" // fallback timer: long silence the model couldn't judge
+)
+
+// Detector modes
+const (
+	// ModeTimer flags moving ships after fixed live-minute silences. It won the
+	// evaluation (notes.md: Nov 20 injection + gap-model results) and is the default.
+	ModeTimer = "timer"
+	// ModeModel uses the reception model (ScoreGap) plus the fallback timer.
+	ModeModel = "model"
+)
+
+// Timer-mode defaults: live minutes of silence before watch and alert
+const (
+	DefaultWatchMinutes = 60
+	DefaultAlertMinutes = 120
 )
 
 // Event kinds, logged whenever a ship's alert status changes
@@ -38,10 +54,12 @@ type Alert struct {
 	MMSI          int64     `json:"mmsi"`
 	Name          string    `json:"name"`
 	Level         string    `json:"level"`
-	Reason        string    `json:"reason"` // ReasonModel or ReasonTimeout
+	Reason        string    `json:"reason"` // ReasonTimer, ReasonModel or ReasonTimeout
+	Tier          string    `json:"tier"`   // coverage tier of the last-fix cell: good / medium / poor / unknown
 	SilentMinutes int       `json:"silentMinutes"`
-	JudgedMinutes int       `json:"judgedMinutes"`
-	Chance        float64   `json:"chance"` // chance bad reception explains the silence
+	LiveMinutes   int       `json:"liveMinutes"`   // of those, minutes the feed could have heard it (timer mode)
+	JudgedMinutes int       `json:"judgedMinutes"` // model mode: minutes in cells with known reception
+	Chance        float64   `json:"chance"`        // model mode: chance bad reception explains the silence (1 in timer mode)
 	LastSeen      time.Time `json:"lastSeen"`
 	LastLat       float64   `json:"lastLat"`
 	LastLon       float64   `json:"lastLon"`
@@ -64,9 +82,16 @@ type Event struct {
 
 // Monitor re-scores every ship on a timer and keeps the current alert list.
 type Monitor struct {
-	model      *reception.Model
-	store      *tracker.Store
-	alive      FeedAlive
+	model          *reception.Model // nil is allowed in timer mode (tiers are then unknown)
+	tierLo, tierHi float64
+	store          *tracker.Store
+	alive          FeedAlive
+
+	Mode string // ModeTimer (default) or ModeModel
+	// Timer mode: live minutes of silence before watch / alert
+	WatchMinutes, AlertMinutes int
+
+	// Model mode
 	WatchAlpha float64
 	AlertAlpha float64
 	// FallbackMinutes: live minutes of silence before the fallback timer flags
@@ -79,18 +104,91 @@ type Monitor struct {
 	prev   map[int64]Alert // last scan's alerts, for diffing
 }
 
+// NewMonitor starts in timer mode. m (the reception model) gives coverage
+// tiers in both modes and is required in model mode.
 func NewMonitor(m *reception.Model, store *tracker.Store, alive FeedAlive) *Monitor {
-	return &Monitor{
+	mo := &Monitor{
 		model: m, store: store, alive: alive,
+		Mode:         ModeTimer,
+		WatchMinutes: DefaultWatchMinutes, AlertMinutes: DefaultAlertMinutes,
 		WatchAlpha: 0.01, AlertAlpha: 0.001,
 		FallbackMinutes: DefaultFallbackMinutes,
 		prev:            map[int64]Alert{},
 	}
+	if m != nil {
+		mo.tierLo, mo.tierHi = m.TierCuts(MinCellData)
+	}
+	return mo
 }
 
-// Scan scores every ship as of now. Returns alerts (most suspicious first)
-// and how many ships were judged at all.
+// TierCuts: the hearing-chance cut points between poor / medium / good.
+func (mo *Monitor) TierCuts() (lo, hi float64) { return mo.tierLo, mo.tierHi }
+
+// Scan scores every ship as of now. Returns alerts (alert before watch, then
+// good coverage first, then longest silence) and how many ships were judged.
 func (mo *Monitor) Scan(now time.Time) ([]Alert, int) {
+	var out []Alert
+	var judged int
+	if mo.Mode == ModeModel {
+		out, judged = mo.scanModel(now)
+	} else {
+		out, judged = mo.scanTimer(now)
+	}
+	SortAlerts(out)
+	return out, judged
+}
+
+// SortAlerts: alert before watch, then by coverage tier (good first: silence
+// where coverage is good is the most surprising), then longest silence.
+func SortAlerts(as []Alert) {
+	sort.SliceStable(as, func(i, j int) bool {
+		a, b := as[i], as[j]
+		if a.Level != b.Level {
+			return a.Level == LevelAlert
+		}
+		if ta, tb := tierRank[a.Tier], tierRank[b.Tier]; ta != tb {
+			return ta < tb
+		}
+		if a.SilentMinutes != b.SilentMinutes {
+			return a.SilentMinutes > b.SilentMinutes
+		}
+		return a.MMSI < b.MMSI
+	})
+}
+
+func (mo *Monitor) newAlert(p ais.Position, level, reason string, silent int) Alert {
+	projLat, projLon := Project(p, float64(silent))
+	return Alert{
+		MMSI: p.MMSI, Name: p.Name, Level: level, Reason: reason,
+		Tier:          CoverageTier(mo.model, p, mo.tierLo, mo.tierHi),
+		SilentMinutes: silent, Chance: 1,
+		LastSeen: p.Time, LastLat: p.Lat, LastLon: p.Lon,
+		SpeedKn: p.SpeedKn, CourseDeg: p.CourseDeg,
+		ProjLat: projLat, ProjLon: projLon,
+	}
+}
+
+func (mo *Monitor) scanTimer(now time.Time) ([]Alert, int) {
+	var out []Alert
+	judged := 0
+	for _, p := range mo.store.Snapshot() {
+		level, live, ok := TimerLevel(p, now, mo.alive, mo.WatchMinutes, mo.AlertMinutes)
+		if !ok {
+			continue
+		}
+		judged++
+		if level == "" {
+			continue
+		}
+		silent := int(min(now.Sub(p.Time), MaxSilence) / time.Minute)
+		a := mo.newAlert(p, level, ReasonTimer, silent)
+		a.LiveMinutes = live
+		out = append(out, a)
+	}
+	return out, judged
+}
+
+func (mo *Monitor) scanModel(now time.Time) ([]Alert, int) {
 	var out []Alert
 	judged := 0
 	for _, p := range mo.store.Snapshot() {
@@ -109,16 +207,10 @@ func (mo *Monitor) Scan(now time.Time) ([]Alert, int) {
 		default:
 			continue
 		}
-		projLat, projLon := Project(p, float64(r.SilentMinutes))
-		out = append(out, Alert{
-			MMSI: p.MMSI, Name: p.Name, Level: level, Reason: reason,
-			SilentMinutes: r.SilentMinutes, JudgedMinutes: r.JudgedMinutes, Chance: r.Prob(),
-			LastSeen: p.Time, LastLat: p.Lat, LastLon: p.Lon,
-			SpeedKn: p.SpeedKn, CourseDeg: p.CourseDeg,
-			ProjLat: projLat, ProjLon: projLon,
-		})
+		a := mo.newAlert(p, level, reason, r.SilentMinutes)
+		a.JudgedMinutes, a.Chance = r.JudgedMinutes, r.Prob()
+		out = append(out, a)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Chance < out[j].Chance })
 	return out, judged
 }
 

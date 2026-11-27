@@ -52,12 +52,21 @@ func (l *eventLog) write(v any, t time.Time) {
 }
 
 func main() {
-	watchAlpha := flag.Float64("watch", 0.01, "flag as watch below this silence chance")
-	alertAlpha := flag.Float64("alert", 0.001, "flag as alert below this silence chance")
-	fallback := flag.Int("fallback", detect.DefaultFallbackMinutes, "flag moving ships the model can't judge after this many live silent minutes (0 = off)")
+	mode := flag.String("detector", detect.ModeTimer, "dark-ship detector: timer (fixed live-minute silences) or model (reception model + fallback)")
+	watchMin := flag.Int("watch-min", detect.DefaultWatchMinutes, "timer mode: live silent minutes before watch")
+	alertMin := flag.Int("alert-min", detect.DefaultAlertMinutes, "timer mode: live silent minutes before alert")
+	watchAlpha := flag.Float64("watch", 0.01, "model mode: flag as watch below this silence chance")
+	alertAlpha := flag.Float64("alert", 0.001, "model mode: flag as alert below this silence chance")
+	fallback := flag.Int("fallback", detect.DefaultFallbackMinutes, "model mode: flag moving ships the model can't judge after this many live silent minutes (0 = off)")
 	addr := flag.String("addr", ":8080", "address to listen on (e.g. :80 in production)")
 	static := flag.String("static", "web/dist", "built frontend to serve at / (skipped if missing)")
 	flag.Parse()
+	switch {
+	case *mode != detect.ModeTimer && *mode != detect.ModeModel:
+		log.Fatalf("-detector must be %q or %q, got %q", detect.ModeTimer, detect.ModeModel, *mode)
+	case *mode == detect.ModeTimer && (*watchMin <= 0 || *alertMin <= *watchMin):
+		log.Fatalf("need 0 < -watch-min < -alert-min, got %d and %d", *watchMin, *alertMin)
+	}
 
 	godotenv.Load()
 	apiKey := os.Getenv("AISSTREAM_API_KEY")
@@ -105,20 +114,34 @@ func main() {
 	hub := api.NewHub()
 	go hub.Run(ctx, store)
 
-	// 3) Dark-ship detector: re-scores every ship every 30 s (if the reception model exists)
+	// 3) Dark-ship detector: re-scores every ship every 30 s. The reception model
+	// gives coverage tiers (both modes) and is required in model mode.
 	var monitor *detect.Monitor
-	if model, err := reception.Load(receptionPath, 20); err != nil {
-		log.Printf("detector off: %v (run cmd/reception to build the model)", err)
+	model, err := reception.Load(receptionPath, 20)
+	if err != nil {
+		model = nil
+		log.Printf("reception model unavailable: %v (run cmd/reception to build it)", err)
+	}
+	if *mode == detect.ModeModel && model == nil {
+		log.Printf("detector off: model mode needs the reception model")
 	} else {
 		monitor = detect.NewMonitor(model, store, live.Alive)
+		monitor.Mode = *mode
+		monitor.WatchMinutes, monitor.AlertMinutes = *watchMin, *alertMin
 		monitor.WatchAlpha, monitor.AlertAlpha = *watchAlpha, *alertAlpha
 		monitor.FallbackMinutes = *fallback
 		monitor.OnEvent = func(e detect.Event) {
 			events.write(e, e.Time)
-			log.Printf("event: %-10s %-20s %9d  %s (%s)  silent %d min", e.Kind, e.Name, e.MMSI, e.Level, e.Reason, e.SilentMinutes)
+			log.Printf("event: %-10s %-20s %9d  %s (%s, %s coverage)  silent %d min", e.Kind, e.Name, e.MMSI, e.Level, e.Reason, e.Tier, e.SilentMinutes)
 		}
 		go monitor.Run(ctx, scanEvery, hub.BroadcastAlerts)
-		log.Printf("detector on: scanning every %s (watch < %g, alert < %g, fallback %d min)", scanEvery, *watchAlpha, *alertAlpha, *fallback)
+		lo, hi := monitor.TierCuts()
+		if *mode == detect.ModeTimer {
+			log.Printf("detector on (timer): scanning every %s, watch at %d, alert at %d live silent minutes", scanEvery, *watchMin, *alertMin)
+		} else {
+			log.Printf("detector on (model): scanning every %s (watch < %g, alert < %g, fallback %d min)", scanEvery, *watchAlpha, *alertAlpha, *fallback)
+		}
+		log.Printf("coverage tiers: poor < %.1f%% ≤ medium < %.1f%% ≤ good (hearing chance/min)", 100*lo, 100*hi)
 	}
 
 	// 4) Encounter detector: scans once a minute (needs the port mask, or ports flood it)

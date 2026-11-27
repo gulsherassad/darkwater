@@ -52,6 +52,44 @@ func (m *Model) Cells() []h3.Cell {
 	return cells
 }
 
+// TierCuts splits cells with at least minData ship-minutes into three
+// coverage tiers by hearing chance: poor < lo <= medium < hi <= good. Cut
+// points are terciles weighted by the feed fixes heard in each cell, so each
+// tier holds about a third of the ship reports the detector starts silences
+// from (cmd/gapmodel takes terciles over training gaps, which start at feed
+// fixes). Returns 0, 0 if no cell qualifies.
+func (m *Model) TierCuts(minData int) (lo, hi float64) {
+	type cw struct{ p, w float64 }
+	var cs []cw
+	total := 0.0
+	for c, cnt := range m.cells {
+		if cnt.Present >= minData && cnt.Heard > 0 {
+			cs = append(cs, cw{m.Prob(c), float64(cnt.Heard)})
+			total += float64(cnt.Heard)
+		}
+	}
+	if len(cs) == 0 {
+		return 0, 0
+	}
+	sort.Slice(cs, func(i, j int) bool { return cs[i].p < cs[j].p })
+	// A cut is the first cell with at least a third (two thirds) of the
+	// weight below it; that cell starts the next tier (as probs[n/3] in cmd/gapmodel).
+	acc := 0.0
+	lo, hi = cs[len(cs)-1].p, cs[len(cs)-1].p
+	foundLo := false
+	for _, c := range cs {
+		if !foundLo && acc >= total/3 {
+			lo, foundLo = c.p, true
+		}
+		if acc >= 2*total/3 {
+			hi = c.p
+			break
+		}
+		acc += c.w
+	}
+	return lo, hi
+}
+
 // Prob is the chance the feed hears a ship in cell c during one minute.
 // Cells with little data are pulled toward the global rate.
 func (m *Model) Prob(c h3.Cell) float64 {

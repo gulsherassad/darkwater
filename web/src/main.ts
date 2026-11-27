@@ -21,7 +21,7 @@ const toT = (iso: string) => Date.parse(iso) / 1000 - BASE;
 const ships = new Map<number, Ship>(); // MMSI -> latest report (in view)
 const history = new Map<number, Trip>(); // MMSI -> recent track
 const alerts = new Map<number, Alert>(); // MMSI -> current alert
-let alertList: Alert[] = []; // same alerts, most suspicious first
+let alertList: Alert[] = []; // same alerts, in server order: alert first, then good coverage, then longest silence
 let alertsVersion = 0;
 let selected: number | null = null;
 let socket: WebSocket | null = null;
@@ -86,7 +86,7 @@ const overlay = new MapboxOverlay({
     }
     if ("projLat" in object) {
       const a = object as Alert;
-      return `${a.name || "Unknown"} — ${a.level}\nsilent ${a.silentMinutes} min · ${oneIn(a.chance)}\nprobable position now`;
+      return `${a.name || "Unknown"} — ${flagSummary(a)}\nprobable position now`;
     }
     return `${(object as Ship).name || "Unknown"} (click for details)`;
   },
@@ -182,6 +182,22 @@ const rgb = (c: [number, number, number]) => `rgb(${c[0]}, ${c[1]}, ${c[2]})`;
 const hhmm = (iso: string) => `${new Date(iso).toISOString().slice(11, 16)} UTC`;
 const byNewest = (a: { time: string }, b: { time: string }) => Date.parse(b.time) - Date.parse(a.time);
 
+// Why a ship was flagged, in words (alerts from an older server lack reason/tier)
+const REASONS: Record<Alert["reason"], string> = {
+  timer: "timer: silent too long",
+  model: "reception model: silence unlikely",
+  timeout: "fallback timer: model couldn't judge",
+};
+const reasonOf = (a: Alert) => a.reason ?? "model";
+const tierOf = (a: Alert) => a.tier ?? "unknown";
+
+// One line: level · reason · coverage · silence (· chance, for the reception model). Plain text: esc() it for HTML.
+function flagSummary(a: Alert): string {
+  const parts = [a.level, reasonOf(a), `${tierOf(a)} coverage`, `silent ${a.silentMinutes} min`];
+  if (reasonOf(a) === "model") parts.push(oneIn(a.chance));
+  return parts.join(" · ");
+}
+
 // ---- Sidebar: dark ships, spoofing, encounters ----
 function section(title: string, items: string[]) {
   const body = items.length > 0 ? items.join("") : `<li class="empty">none yet</li>`;
@@ -194,7 +210,7 @@ function renderAlerts() {
       <li data-kind="dark" data-mmsi="${a.mmsi}">
         <span class="dot" style="background:${rgb(levelColor(a.level))}"></span>
         <strong>${esc(a.name || "Unknown")}</strong>
-        <small>${esc(a.level)} · silent ${a.silentMinutes} min · ${esc(oneIn(a.chance))}</small>
+        <small>${esc(flagSummary(a))}</small>
       </li>`
   );
 
@@ -376,8 +392,17 @@ function updatePanel() {
   if (a) {
     rows += `
       <dt>Flag</dt><dd style="color:${rgb(levelColor(a.level))}">${esc(a.level.toUpperCase())}</dd>
-      <dt>Silent</dt><dd>${esc(a.silentMinutes)} min (${esc(a.judgedMinutes)} in known coverage)</dd>
+      <dt>Reason</dt><dd>${esc(REASONS[reasonOf(a)] ?? reasonOf(a))}</dd>
+      <dt>Coverage</dt><dd>${esc(tierOf(a))} <small>(where it was last heard)</small></dd>`;
+    if (reasonOf(a) === "timer") {
+      rows += `
+      <dt>Silent</dt><dd>${esc(a.silentMinutes)} min (${esc(a.liveMinutes)} with our feed listening)</dd>`;
+    } else {
+      rows += `
+      <dt>Silent</dt><dd>${esc(a.silentMinutes)} min (${esc(a.judgedMinutes)} in known coverage)</dd>`;
+      if (reasonOf(a) === "model") rows += `
       <dt>Chance</dt><dd>${esc(oneIn(a.chance))} that bad reception explains it</dd>`;
+    }
   }
   if (s) {
     const ago = Math.max(0, Math.round((Date.now() - Date.parse(s.time)) / 1000));

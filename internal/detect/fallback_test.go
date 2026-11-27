@@ -34,7 +34,9 @@ func emptyModel() *reception.Model { return reception.Fit(map[h3.Cell]reception.
 func monitorFor(m *reception.Model, p ais.Position, alive FeedAlive) *Monitor {
 	store := tracker.New()
 	store.Update(p)
-	return NewMonitor(m, store, alive)
+	mo := NewMonitor(m, store, alive)
+	mo.Mode = ModeModel // the fallback timer belongs to model mode
+	return mo
 }
 
 func TestFallbackFiresWhenModelCantJudge(t *testing.T) {

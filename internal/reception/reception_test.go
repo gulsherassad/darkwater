@@ -63,3 +63,26 @@ func TestSaveLoad(t *testing.T) {
 		}
 	}
 }
+
+func TestTierCuts(t *testing.T) {
+	// Sorted by chance: 1%, 5%, 10%, 20% (100 heard reports each) and 40% (300).
+	// Total 700. The 20% cell is the first with ≥ 1/3 (233) of the reports below
+	// it (300) → lo = 20%. No cell has ≥ 2/3 (467) below it, so the top tier is
+	// just the best cell → hi = 40%.
+	cs := map[h3.Cell]Counts{
+		cell(55.0, 11.0): {Present: 10000, Heard: 100},
+		cell(55.5, 11.0): {Present: 2000, Heard: 100},
+		cell(56.0, 11.0): {Present: 1000, Heard: 100},
+		cell(56.5, 11.0): {Present: 500, Heard: 100},
+		cell(57.0, 11.0): {Present: 750, Heard: 300},
+		cell(57.5, 11.0): {Present: 10, Heard: 5}, // too little data: ignored
+	}
+	m := Fit(cs, 0) // no smoothing: Prob = Heard/Present
+	lo, hi := m.TierCuts(30)
+	if math.Abs(lo-0.2) > 1e-9 || math.Abs(hi-0.4) > 1e-9 {
+		t.Fatalf("want cuts 0.20 / 0.40, got %.3f / %.3f", lo, hi)
+	}
+	if lo, hi := Fit(map[h3.Cell]Counts{}, 20).TierCuts(30); lo != 0 || hi != 0 {
+		t.Fatalf("no data: want 0, 0, got %g, %g", lo, hi)
+	}
+}

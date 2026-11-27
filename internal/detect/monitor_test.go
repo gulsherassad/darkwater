@@ -11,6 +11,7 @@ func TestMonitorLevels(t *testing.T) {
 	store := tracker.New()
 	store.Update(ship)                                 // heard once, at `start`, then silent
 	mo := NewMonitor(modelWith(500, 1000), store, nil) // ~50% hearing chance per minute
+	mo.Mode = ModeModel
 
 	// 8 silent minutes: 0.5^8 ≈ 0.004 → below 0.01 (watch), above 0.001 (not alert)
 	alerts, judged := mo.Scan(start.Add(8 * time.Minute))
@@ -34,6 +35,7 @@ func TestMonitorEvents(t *testing.T) {
 	store := tracker.New()
 	store.Update(ship)
 	mo := NewMonitor(modelWith(500, 1000), store, nil)
+	mo.Mode = ModeModel
 
 	// Silent 8 min → opens as watch
 	now := start.Add(8 * time.Minute)

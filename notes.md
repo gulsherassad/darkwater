@@ -355,3 +355,24 @@ Idea: feed silences are bursty, so learn how long confirmed feed misses last ins
   in practice it collapses to "flag after ~25–30 live minutes" — a naive timer in live minutes for moving ships.
 - Not wired into the server. Worth trying only with much more fit data (several days) to estimate group tails, or with a feature
   that predicts long feed silences better than cell/rate (e.g. simultaneous silence of nearby ships = throttling burst).
+
+## Decision: live detector switched to a timer (server -detector=timer, default)
+- Timer mode: a ship moving ≥ 1 kn at its last fix → watch after 60, alert after 120 live minutes of silence (-watch-min / -alert-min).
+  Live minutes as the fallback counts them: feed alive, projected position still inside the feed area, capped at 6 h;
+  silences spanning > 5 min of feed outage aren't judged. Reason "timer". The reception model + fallback stay available (-detector=model).
+- Why:
+  - Nov 20 injection (held-out ships, 436.6 control ship-hours): at matched false alarms the naive timer beat the reception model
+    (α=0.01: 5.0/100 h, 41% ≤ 1 h vs naive ≥ 30: 6.4/100 h, 100%) and the empirical gap model (grouped and pooled) on both setups.
+  - Live: all 32 judgeable Nov 20 alerts from the reception model were feed misses (DMA heard the ship throughout).
+  - Thresholds: naive ≥ 60 had 0.69 false alarms/100 h (3 of 6,410 real feed-miss silences) and caught 100% within 1 h;
+    ≥ 90 and ≥ 120 had 0 alarms (< 0.69/100 h, the controls can't resolve lower). 60 = watch, 120 = alert keeps alerts for silences
+    no confirmed feed miss in our data has reached (longest live gaps seen: 79 min Nov 12, 104 min Nov 20).
+  - The live timer is closest to "gap pooled α=0.01" fitted on Nov 20 (flags at 60 live min): 0.69/100 h, 87% ≤ 1 h — the 13% shortfall vs
+    the wall-clock naive rule is ships whose last feed fix was < 1 kn, which the timer doesn't judge (by design: moored/anchored ships).
+  - Expected watch rate from feed misses alone: ~0.7 per 100 moving ship-hours ≈ 1 per hour at ~130 judged ships (rough; Nov 20 only).
+- Coverage tier on every alert/event (`tier`: good / medium / poor / unknown), from the reception model's cell of the last fix.
+  Cut points = terciles of cell hearing chance weighted by heard feed fixes (as cmd/gapmodel's terciles over gaps, which start at fixes);
+  cells < 30 ship-min = unknown. Live model (data/grid/reception-res6.csv): ≈ 12% / 16% (gapmodel Nov 12 fit-set: 13.9% / 19.5%).
+  Weighting by ship-minutes present instead would give 0.9% / 7.6% — not comparable. Timer mode runs without the model (tier unknown).
+- Alerts are sorted: alert before watch, then tier good → medium → poor → unknown (silence in good coverage is the most surprising),
+  then longest silence. Web: Dark list and ship panel show reason and coverage tier; "chance" only for reception-model alerts.

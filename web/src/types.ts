@@ -16,9 +16,12 @@ export type Alert = {
   mmsi: number;
   name: string;
   level: "watch" | "alert";
+  reason: "timer" | "model" | "timeout"; // timer mode, reception model, or model mode's fallback timer
+  tier: "good" | "medium" | "poor" | "unknown"; // coverage of the cell it was last heard in
   silentMinutes: number;
-  judgedMinutes: number;
-  chance: number;
+  liveMinutes: number; // timer mode: silent minutes the feed could have heard it
+  judgedMinutes: number; // model mode: silent minutes in cells with known reception
+  chance: number; // model mode: chance bad reception explains it (1 in timer mode)
   lastSeen: string;
   lastLat: number;
   lastLon: number;
