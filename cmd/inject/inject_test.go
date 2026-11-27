@@ -35,19 +35,19 @@ func always(int64) bool { return true }
 var minute0 = t0.Unix() / 60
 
 func TestWatchCountsSilenceBeforeSwitchOff(t *testing.T) {
-	o := Watch(halfModel(), lastFix, t0, watchSteps, always, minute0+1000, []float64{0.001}, []int{15}, 0)
+	o := Watch(halfModel(), lastFix, t0, watchSteps, always, minute0+1000, []float64{0.001}, []int{15}, 0, nil, nil)
 	// Silent 5 min at T, needs 10: flagged 5 min after T. Naive 15 min: 10 min after T.
 	if o.Alpha[0] != 5 || o.Naive[0] != 10 {
 		t.Fatalf("want α at minute 5, naive at 10; got %v / %v", o.Alpha, o.Naive)
 	}
-	if o.Censored {
-		t.Fatal("watch ended because every rule fired, not censored")
+	if o.Censored || o.Watched != watchSteps {
+		t.Fatalf("watched the full window, not censored: %+v", o)
 	}
 }
 
 func TestWatchCensoredAtEndOfFeed(t *testing.T) {
 	// Feed data ends 3 minutes after T: minutes 0..3 watched, no detection yet.
-	o := Watch(halfModel(), lastFix, t0, watchSteps, always, minute0+3, []float64{0.001}, []int{15}, 0)
+	o := Watch(halfModel(), lastFix, t0, watchSteps, always, minute0+3, []float64{0.001}, []int{15}, 0, nil, nil)
 	if !o.Censored || o.Outage || o.Watched != 4 || o.Alpha[0] != notDetected {
 		t.Fatalf("want censored after 4 minutes, undetected: %+v", o)
 	}
@@ -56,7 +56,7 @@ func TestWatchCensoredAtEndOfFeed(t *testing.T) {
 func TestWatchCensoredByFeedOutage(t *testing.T) {
 	// Feed down from T+1 for 10 minutes: once more than MaxFeedDownMin are down, judging stops.
 	alive := func(m int64) bool { return m <= minute0 || m > minute0+10 }
-	o := Watch(halfModel(), lastFix, t0, watchSteps, alive, minute0+1000, []float64{0.001}, []int{60}, 0)
+	o := Watch(halfModel(), lastFix, t0, watchSteps, alive, minute0+1000, []float64{0.001}, []int{60}, 0, nil, nil)
 	if !o.Censored || !o.Outage {
 		t.Fatalf("feed outage should censor the watch: %+v", o)
 	}
@@ -68,7 +68,7 @@ func TestWatchCensoredByFeedOutage(t *testing.T) {
 func TestWatchStationaryLastFixIsNeverJudged(t *testing.T) {
 	still := lastFix
 	still.SpeedKn = 0.5 // below detect.MinSpeedKn
-	o := Watch(halfModel(), still, t0, watchSteps, always, minute0+1000, []float64{0.05}, []int{15}, 0)
+	o := Watch(halfModel(), still, t0, watchSteps, always, minute0+1000, []float64{0.05}, []int{15}, 0, nil, nil)
 	if o.Alpha[0] != notDetected || o.Censored || o.Watched != watchSteps {
 		t.Fatalf("model should never flag (watched the full 6 h, a miss): %+v", o)
 	}
@@ -82,7 +82,7 @@ func TestWatchOutageCensorsSlowShipsToo(t *testing.T) {
 	still := lastFix
 	still.SpeedKn = 0
 	alive := func(m int64) bool { return m <= minute0 || m > minute0+30 }
-	o := Watch(halfModel(), still, t0, watchSteps, alive, minute0+1000, []float64{0.05}, []int{60}, 0)
+	o := Watch(halfModel(), still, t0, watchSteps, alive, minute0+1000, []float64{0.05}, []int{60}, 0, nil, nil)
 	if !o.Outage || o.Watched != detect.MaxFeedDownMin+1 || o.Naive[0] != notDetected {
 		t.Fatalf("slow ship's watch must end at the outage too (naive can't fire during it): %+v", o)
 	}
@@ -105,7 +105,7 @@ func TestCandidates(t *testing.T) {
 		truth[m] = presence.Fix{Minute: m, SpeedKn: 10}
 	}
 	truth[5] = presence.Fix{Minute: 5, SpeedKn: 2}
-	fixes := []ais.Position{{Time: time.Unix(3*60, 0)}} // first heard at minute 3
+	fixes := []ais.Position{{Time: time.Unix(3*60, 0)}} // first heard at the start of minute 3
 	alive := func(m int64) bool { return m <= 50 }
 
 	got := candidates(truth, fixes, alive, 0, 200)
@@ -176,13 +176,13 @@ func TestWatchFallbackAndCombined(t *testing.T) {
 	empty := reception.Fit(map[h3.Cell]reception.Counts{}, 20)
 	moving := lastFix
 	moving.SpeedKn = 5
-	o := Watch(empty, moving, t0, watchSteps, always, minute0+1000, []float64{0.001}, []int{15}, 90)
+	o := Watch(empty, moving, t0, watchSteps, always, minute0+1000, []float64{0.001}, []int{15}, 90, nil, nil)
 	// Silent 5 min at T: 90 live minutes reached 85 min after T
 	if o.Fallback != 85 || o.Alpha[0] != notDetected || firstOf(o.Alpha[0], o.Fallback) != 85 {
 		t.Fatalf("want fallback at 85, model never: %+v", o)
 	}
 	// Model judges everything: it fires first, and the fallback never does
-	o = Watch(halfModel(), lastFix, t0, watchSteps, always, minute0+1000, []float64{0.001}, []int{15}, 90)
+	o = Watch(halfModel(), lastFix, t0, watchSteps, always, minute0+1000, []float64{0.001}, []int{15}, 90, nil, nil)
 	if o.Alpha[0] != 5 || o.Fallback != notDetected || firstOf(o.Alpha[0], o.Fallback) != 5 {
 		t.Fatalf("want model at 5, no fallback: %+v", o)
 	}
@@ -194,5 +194,20 @@ func TestFeedStretches(t *testing.T) {
 	run, window, start := feedStretches(alive, 0, 44, 5)
 	if run != 17 || window != 32 || start != 0 { // 0..31: 3 down at 10-12, 2 at 30-31
 		t.Fatalf("want run 17, window 32 from 0; got %d, %d from %d", run, window, start)
+	}
+}
+
+func TestCandidatesNeedAFixAtOrBeforeT(t *testing.T) {
+	truth := map[int64]presence.Fix{}
+	for m := int64(0); m <= 200; m++ {
+		truth[m] = presence.Fix{Minute: m, SpeedKn: 10}
+	}
+	fixes := []ais.Position{{Time: time.Unix(3*60+30, 0)}} // first heard mid-minute 3
+	got := candidates(truth, fixes, always, 0, 50)
+	if got[0] != 4 {
+		t.Fatalf("minute 3 starts before the first fix: first candidate should be 4, got %d", got[0])
+	}
+	if _, ok := lastFixAtOrBefore(fixes, time.Unix(got[0]*60, 0)); !ok {
+		t.Fatal("every candidate must have a last fix")
 	}
 }

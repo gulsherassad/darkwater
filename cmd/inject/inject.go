@@ -7,6 +7,7 @@ import (
 
 	"github.com/gulsherassad/darkwater/internal/ais"
 	"github.com/gulsherassad/darkwater/internal/detect"
+	"github.com/gulsherassad/darkwater/internal/gapmodel"
 	"github.com/gulsherassad/darkwater/internal/presence"
 	"github.com/gulsherassad/darkwater/internal/reception"
 )
@@ -20,24 +21,36 @@ const (
 
 // Outcome of watching one silence minute by minute.
 type Outcome struct {
-	Watched  int   // minutes scored (minute 0 .. Watched-1 after the start)
-	Censored bool  // watch ended early: end of feed data or a feed outage (not a miss)
-	Outage   bool  // ...and it was a feed outage (detector stops judging by design)
-	Alpha    []int // per alpha: first minute flagged, or notDetected
-	Naive    []int // per naive threshold: first minute flagged, or notDetected
-	Fallback int   // first minute the fallback timer (detect.Timeout) fired, or notDetected
+	Watched  int     // minutes scored (minute 0 .. Watched-1 after the start)
+	Censored bool    // watch ended early: end of feed data or a feed outage (not a miss)
+	Outage   bool    // ...and it was a feed outage (detector stops judging by design)
+	Alpha    []int   // per alpha: first minute flagged, or notDetected
+	Naive    []int   // per naive threshold: first minute flagged, or notDetected
+	Fallback int     // first minute the fallback timer (detect.Timeout) fired, or notDetected
+	Emp      [][]int // per empirical scorer, per its alpha: first minute flagged, or notDetected
 }
+
+// EmpScorer scores a silence of t live minutes with an empirical gap model
+// (gapmodel), already bound to the ship's group: p = S(t).
+type EmpScorer func(t int) float64
 
 // Watch scores a ship whose last feed fix is `last`, at start, start+1 min, ...
 // for up to `steps` minutes, exactly as the live monitor would (detect.ScoreGap).
-// It stops early at the end of the feed data (endMinute, Unix minutes), when a
-// feed outage makes the silence unjudgeable (detect.MaxFeedDownMin), or once
-// every rule has fired. fallbackMin is the fallback timer's threshold, exactly
-// as the live monitor uses it (0 = off).
+// It stops early at the end of the feed data (endMinute, Unix minutes) or when a
+// feed outage makes the silence unjudgeable (detect.MaxFeedDownMin). It does not
+// stop once every rule has fired, so the minutes watched (control ship-hours)
+// don't depend on which rules are being compared. fallbackMin is the fallback timer's threshold, exactly
+// as the live monitor uses it (0 = off). emps are empirical gap-model scorers,
+// each flagging when S(t) < alpha for alpha in empAlphas, with t and the
+// judgeability rules from gapmodel.Silence.
 func Watch(m *reception.Model, last ais.Position, start time.Time, steps int,
-	alive detect.FeedAlive, endMinute int64, alphas []float64, naive []int, fallbackMin int) Outcome {
+	alive detect.FeedAlive, endMinute int64, alphas []float64, naive []int, fallbackMin int,
+	emps []EmpScorer, empAlphas []float64) Outcome {
 
 	o := Outcome{Alpha: fill(len(alphas)), Naive: fill(len(naive)), Fallback: notDetected}
+	for range emps {
+		o.Emp = append(o.Emp, fill(len(empAlphas)))
+	}
 	for k := 0; k < steps; k++ {
 		now := start.Add(time.Duration(k) * time.Minute)
 		if now.Unix()/60 > endMinute {
@@ -52,28 +65,34 @@ func Watch(m *reception.Model, last ais.Position, start time.Time, steps int,
 		}
 		r := detect.ScoreGap(m, last, now, alive)
 		o.Watched = k + 1
-		pending := false
 		for i, a := range alphas {
 			if o.Alpha[i] == notDetected && r.Suspicious(a) {
 				o.Alpha[i] = k
 			}
-			pending = pending || o.Alpha[i] == notDetected
 		}
 		for i, n := range naive {
 			if o.Naive[i] == notDetected && r.SilentMinutes >= n {
 				o.Naive[i] = k
 			}
-			pending = pending || o.Naive[i] == notDetected
+		}
+		if len(emps) > 0 {
+			t, judged := gapmodel.Silence(last, now, alive)
+			for e, score := range emps {
+				p := 1.0
+				if judged {
+					p = score(t)
+				}
+				for i, a := range empAlphas {
+					if o.Emp[e][i] == notDetected && p < a {
+						o.Emp[e][i] = k
+					}
+				}
+			}
 		}
 		if fallbackMin > 0 && o.Fallback == notDetected {
 			if detect.Timeout(r, last, now, alive, fallbackMin) {
 				o.Fallback = k
-			} else {
-				pending = true
 			}
-		}
-		if !pending {
-			return o // every rule has fired: nothing left to learn
 		}
 	}
 	return o
@@ -142,21 +161,28 @@ func fill(n int) []int {
 // lastFixAtOrBefore is what the detector would know if the ship switched off
 // at t: its last real feed fix at or before t. fixes are oldest first.
 func lastFixAtOrBefore(fixes []ais.Position, t time.Time) (ais.Position, bool) {
-	i := sort.Search(len(fixes), func(i int) bool { return fixes[i].Time.After(t) })
-	if i == 0 {
+	i := lastIndexAtOrBefore(fixes, t)
+	if i < 0 {
 		return ais.Position{}, false
 	}
-	return fixes[i-1], true
+	return fixes[i], true
+}
+
+// lastIndexAtOrBefore: index of the last fix at or before t, or -1.
+func lastIndexAtOrBefore(fixes []ais.Position, t time.Time) int {
+	return sort.Search(len(fixes), func(i int) bool { return fixes[i].Time.After(t) }) - 1
 }
 
 // candidates lists the minutes at which a ship could switch off: per DMA it is
 // moving >= switchOffKn and stays present every minute for stayAfterMin after;
-// the feed was alive; and the feed had heard the ship at least once before.
+// the feed was alive; and the feed had heard the ship at or before that minute's
+// start (so the detector has a last fix: the first minute counted is the one
+// starting at or after the first fix).
 func candidates(truth map[int64]presence.Fix, fixes []ais.Position, alive detect.FeedAlive, from, to int64) []int64 {
 	if len(fixes) == 0 {
 		return nil
 	}
-	firstHeard := fixes[0].Time.Unix() / 60
+	firstHeard := (fixes[0].Time.Unix() + 59) / 60
 	var out []int64
 	for m := max(from, firstHeard); m <= to; m++ {
 		f, ok := truth[m]

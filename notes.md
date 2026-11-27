@@ -271,3 +271,87 @@
 - Several windows end at a "cleared" after the laptop slept (06:54, 20:53): DMA fixes during our outage are excluded but listed
 - Implication: these were feed throttling, not dark ships. Possible causes (untested): the live model's per-cell hearing is
   ~25% above Nov 20 levels (stability check), and feed silences are correlated across ships (several open within minutes, e.g. 05:07–05:12)
+
+## Empirical gap model (internal/gapmodel, cmd/gapmodel) — does it beat the naive timer? No.
+Idea: feed silences are bursty, so learn how long confirmed feed misses last instead of multiplying per-minute hearing chances.
+- Training gaps: fit-set ships (FNV split); a gap starts at a feed fix ≥ 1 kn where DMA shows the ship present & moving.
+  Length = live minutes exactly as detect.LiveMinutes (feed alive + projected position in the feed area, capped at 6 h).
+  Ends (event) at the next feed fix; right-censored at a feed outage (> MaxFeedDownMin), end of data, the 6 h cap, or when DMA
+  stops showing the ship present & moving (censoring rather than dropping avoids biasing toward short gaps).
+- S_g(t) = P(silent ≥ t live minutes), Kaplan–Meier per group; groups = reception tier at the last fix (terciles of fit-set
+  reception-model hearing chance over training gaps; < 30 ship-min = unknown) × own reporting rate (median of last ≤ 5 feed gaps
+  not spanning an outage: < 3 / 3–6 / 6–12 / ≥ 12 min / none). 20 groups.
+- Shrinkage, per minute on the hazard: h_g(t) = (d_g(t) + k·h_pool(t)) / (n_g(t) + k), k = 20 "pseudo-ships at risk".
+  Where a group has many gaps still at risk its own hazard dominates; in its tail or when small it follows the pooled hazard;
+  an empty group equals the pooled curve. Pooled-only curve = the naive timer inside the same framework (moving ships, live minutes).
+- Score p = S_g(t) at the current silent live minutes; flag if p < α. Same "moving at last fix" and outage rules as ScoreGap.
+- Sanity: refactoring cmd/inject onto internal/evalday reproduced the Nov 20 numbers above exactly.
+- Fixed a pre-existing cmd/inject bug: a switch-off minute could start before the ship's first feed fix, giving an empty
+  "last fix" (speed 0, year 1). Candidates now start at the first minute beginning at/after the first fix (1,091 → 1,099 naive n).
+  Watches also no longer stop when every rule has fired, so control ship-hours don't depend on the rule set (still 436.6 h).
+
+### Diagnostics (cmd/gapmodel; plain KM quantiles in live minutes; — = not reached because of censoring)
+- Nov 12 (99 feed min): 2,287 gaps on 176 ships, 289 censored (103 outage, 115 end of data, 71 DMA lost/stopped). Pooled p50/p90/p99 = 4/11/80;
+  longest gap 79 → the pooled curve hits 0 at 80: every α ≤ 0.01 just means "longer than any gap seen" (tail not estimable).
+  Tiers: poor 4/13/—, medium 4/10/27, good 3/8/16, unknown 4/12/80. Rates: <3 4/11/39, 3–6 4/10/30, 6–12 4/12/—, ≥12 6/15/— (n=32), none 5/23/80.
+  Log-rank (optimistic: gaps of a ship aren't independent): tiers χ²=54.7 (df 3), rates 24.1 (df 4), all groups 100.3 (df 18).
+- Nov 20 (314 feed min): 7,479 gaps on 359 ships, 956 censored (685 outage, 271 DMA). Pooled 4/12/60, longest 104 (censored → pooled never < 0.5%).
+  Tiers: poor 4/15/—, medium 4/11/23, good 3/9/19, unknown 4/14/—. Rates: <3 4/10/25, 3–6 4/12/50, 6–12 4/13/60, ≥12 5/21/— (n=85), none 4/18/—.
+  Log-rank: tiers χ²=199, rates 54.5, all 242.
+- So groups do differ, mostly by reception tier (p90 9 vs 15 min); rate adds little within a tier. But they differ in the body
+  (p50–p90), and the decision needs the 1–2% tail, which rests on a handful of gaps per group.
+- Silence needed to flag at α=0.02 (Nov 20): pooled 28; good tier 16–24; medium 20–32; poor 32–never; unknown 32–41.
+  At α=0.01 most poor/unknown groups never flag; at α ≤ 0.005 almost nothing does.
+
+### Setup (a), headline: fit on Nov 12 (fit-set ships), test on Nov 20 held-out ships
+1,610 injections on 322 ships; controls 6,410 real feed-miss silences on 327 ships, 436.6 ship-hours; longest watch 113 min (≤ 2 h n/a).
+| rule | alarms/100 h | ≤ 30 min (n) | ≤ 1 h (n) | median |
+|---|---|---|---|---|
+| naive ≥ 15 | 48.10 | 100% (1099) | 100% (1099) | 12 |
+| naive ≥ 20 | 21.07 | 100% (1009) | 100% (1009) | 17 |
+| naive ≥ 30 | 6.41 | 100% (840) | 100% (840) | 27 |
+| naive ≥ 45 | 2.98 | 9.7% (774) | 100% (638) | 42 |
+| naive ≥ 60 | 0.69 | 2.4% (756) | 100% (436) | 57 |
+| naive ≥ 90 | 0 | 0.6% (748) | 1.1% (372) | 87 |
+| reception α=0.05 (Nov 12 fit-set) | 8.02 | 20.9% (788) | 27.3% (507) | — |
+| reception α=0.01 | 2.98 | 10.6% (755) | 17.4% (428) | — |
+| reception α=0.001 | 0.69 | 2.2% (742) | 10.0% (385) | — |
+| gap grouped α=0.05 | 37.79 | 90.3% (955) | 90.3% (933) | 14 |
+| gap grouped α=0.02 | 9.16 | 72.4% (810) | 87.8% (736) | 27 |
+| gap grouped α=0.01 | 1.15 | 11.4% (758) | 35.4% (492) | 75 |
+| gap grouped α=0.005 / 0.001 | 0 | 0.5% (748) | 2.8% (374) | 79 |
+| gap pooled α=0.05 | 34.59 | 88.7% (975) | 88.7% (953) | 14 |
+| gap pooled α=0.02 | 8.47 | 89.0% (810) | 89.0% (777) | 25 |
+| gap pooled α ≤ 0.01 | 0 | 0.5% (748) | 2.8% (374) | 79 |
+- Matched false alarms (closest naive / reception): grouped α=0.05 (37.8/100 h, 90% ≤ 30) vs naive ≥ 15 (48.1, 100%) — but naive ≥ 20
+  has fewer alarms (21.1) and still 100%; grouped α=0.02 (9.2, 88% ≤ 1 h) vs naive ≥ 30 (6.4, 100%) / reception α=0.05 (8.0, 27%);
+  grouped α=0.01 (1.15, 35% ≤ 1 h, median 75) vs naive ≥ 60 (0.69, 100%, median 57) / reception α=0.001 (0.69, 10%);
+  grouped α ≤ 0.005 (0 alarms, median 79) vs naive ≥ 90 (0, median 87).
+- At every grouped α there is a naive N with fewer or equal false alarms and higher detection. Grouped also loses to pooled at
+  α=0.02 (9.2 vs 8.5 alarms, 72% vs 89% ≤ 30 min). It does beat the old reception model at matched alarms everywhere
+  (e.g. 9.2/100 h → 88% ≤ 1 h vs reception α=0.05 8.0/100 h → 27%).
+- By tier (α=0.01, ≤ 1 h): good 76.5% (n=92) vs reception 41.5%; unknown cells 37.6% (270) vs 7.7%; poor 9.5% vs 2.0%.
+- Real feed-miss silences flagged (of 6,410 on 327 ships): grouped α=0.05 165 (118 ships), 0.02 40 (38), 0.01 5 (5), ≤ 0.005 0;
+  pooled 151 / 37 / 0; naive ≥ 30 28 (28 ships), ≥ 60 3, ≥ 90 0; reception α=0.01 13 (9 ships).
+
+### Setup (b): fit on Nov 20 fit-set ships, test on Nov 20 held-out ships
+- grouped α=0.05 33.4/100 h, 90.5% ≤ 30; α=0.02 10.5, 48.6% ≤ 30 / 71.4% ≤ 1 h; α=0.01 2.3, 28.2% ≤ 1 h; α=0.005 0, 12.2% ≤ 1 h; α=0.001 never fires
+- pooled α=0.05 34.6, 88.7%; α=0.02 7.3, 88.5% (median 26); α=0.01 0.69, 87.3% ≤ 1 h (median 58) = naive ≥ 60 (0.69, 100%, 57); α ≤ 0.005 never
+- Same verdict: naive ≥ 30 (6.4, 100%) beats grouped α=0.02 (10.5, 71%); naive ≥ 45 (3.0, 100% ≤ 1 h) beats grouped α=0.01 (2.3, 28%).
+  Grouped is worse than pooled even same-day (α=0.01: 2.3 alarms and 28% vs 0.69 and 87%).
+- Shrinkage sensitivity (k = 100, 500): grouped converges to pooled (e.g. (a) k=100 α=0.02: 7.8/100 h, 90.6% ≤ 1 h, median 25;
+  (b) k=500 α=0.01: 0.9/100 h, 63% ≤ 1 h). No strength beats naive at matched alarms.
+
+### Verdict
+- Setup (a): NO. The grouped empirical model does not beat the naive timer at matched false alarms. At its best point
+  (α=0.02: 9.2 alarms/100 h, 88% detected ≤ 1 h, median 27 min) naive ≥ 30 min has 30% fewer alarms (6.4) and detects 100% by 30 min
+  with the same median (27). Grouping by reception tier / reporting rate also doesn't beat its own pooled curve.
+- Why: (1) on synthetic switch-offs every silence lasts forever, so any monotone silence threshold detects 100% at its threshold;
+  a model can only win by cutting false alarms, i.e. by knowing which ships' long feed silences are normal. Groups differ in the
+  body of the gap distribution but the 1–2% tail that sets the threshold rests on tens of gaps per group and doesn't transfer
+  (Nov 12 tail ends at 79 min). (2) ~11% of injections have a slow last feed fix (< 1 kn, though DMA had ≥ 3 kn at T): the
+  model (like the reception model) never judges those; naive ignores speed. (3) Controls: 436.6 h can't separate rates < 0.7/100 h.
+- The empirical approach is a large improvement over the per-minute reception model (which is miscalibrated: bursty gaps), but
+  in practice it collapses to "flag after ~25–30 live minutes" — a naive timer in live minutes for moving ships.
+- Not wired into the server. Worth trying only with much more fit data (several days) to estimate group tails, or with a feature
+  that predicts long feed silences better than cell/rate (e.g. simultaneous silence of nearby ships = throttling burst).
