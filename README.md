@@ -7,6 +7,13 @@ Ships broadcast their position over AIS. When one goes quiet, it may have
 switched its transmitter off, or the receiver may just have missed it. Most of
 this project is about telling those two apart, and measuring how well that works.
 
+![Map of Danish waters with ship positions and AIS coverage by area](coverage.webp)
+
+*Coverage around Denmark. Purple areas have ships in the Danish shore records that
+the live feed never picked up. Green areas appear in both, and orange only in the feed.
+The Danish records cover a full day and the feed only the sessions I recorded, so
+some of the purple is down to recording time.*
+
 ## What it does
 
 - **Dark ships:** flags a moving ship after 60 minutes of silence (watch) and
